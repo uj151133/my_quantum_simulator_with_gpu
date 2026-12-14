@@ -35,6 +35,7 @@ struct GPUSV {
 // 行列の意味上の形（ビットで持つ。両方立つこともある：スカラーや零行列）
 constexpr uint32_t SHAPE_COL  = 1u;   // 第 0 列以外がゼロ
 constexpr uint32_t SHAPE_DIAG = 2u;   // 非対角がゼロ
+constexpr uint32_t SHAPE_SCALAR = 8u; // スカラー×単位行列（4 は fillNode の零ブロックの印に使っている）
 
 struct GPUInput {
     SonKind kind;
@@ -58,6 +59,7 @@ enum class GpuOp { Mul, Add, Kron };
 
 // 結果の密葉をどの持ち方で作るか。オペランドの形から決め、config（leaf.column / leaf.diagonal）で絞る。
 uint32_t outputStore(GpuOp op, const GPUInput& A, const GPUInput& B);
+
 
 GPUInput flattenQMDD(const QMDDEdge& root);
 

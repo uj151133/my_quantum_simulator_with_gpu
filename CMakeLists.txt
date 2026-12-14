@@ -225,24 +225,29 @@ endif()
 set(GPU_BACKEND_SRC "")
 if(APPLE)
     add_compile_definitions(USE_METAL)
-    set(GPU_BACKEND_SRC src/modules/Heian.mm)
-    # Heian.mm は ARC 前提（バッファの所有権を __bridge_retained / __bridge_transfer で受け渡す）
-    set_source_files_properties(src/modules/Heian.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    set(METAL_SRC ${CMAKE_SOURCE_DIR}/src/modules/Heian.metal)
-    set(METAL_AIR ${CMAKE_BINARY_DIR}/Heian.air)
+    set(GPU_BACKEND_SRC src/modules/Heian.mm src/modules/MEMOtails.mm)
+    # Heian.mm / MEMOtails.mm は ARC 前提（バッファの所有権を __bridge_retained / __bridge_transfer で受け渡す）
+    set_source_files_properties(src/modules/Heian.mm src/modules/MEMOtails.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    # Heian.metal と MEMOtails.metal を別々に .air にして、1 つの Heian.metallib にまとめる
+    set(METAL_SHARED_HDR ${CMAKE_SOURCE_DIR}/src/modules/HeianShared.h)
     set(METAL_LIB ${CMAKE_BINARY_DIR}/Heian.metallib)
-
-    add_custom_command(
-        OUTPUT ${METAL_AIR}
-        COMMAND xcrun -sdk macosx metal -c ${METAL_SRC} -o ${METAL_AIR}
-        DEPENDS ${METAL_SRC}
-        COMMENT "Compiling Metal shader"
-    )
+    set(METAL_AIRS "")
+    foreach(METAL_NAME Heian MEMOtails)
+        set(METAL_SRC ${CMAKE_SOURCE_DIR}/src/modules/${METAL_NAME}.metal)
+        set(METAL_AIR ${CMAKE_BINARY_DIR}/${METAL_NAME}.air)
+        add_custom_command(
+            OUTPUT ${METAL_AIR}
+            COMMAND xcrun -sdk macosx metal -c ${METAL_SRC} -o ${METAL_AIR}
+            DEPENDS ${METAL_SRC} ${METAL_SHARED_HDR}
+            COMMENT "Compiling Metal shader ${METAL_NAME}.metal"
+        )
+        list(APPEND METAL_AIRS ${METAL_AIR})
+    endforeach()
 
     add_custom_command(
         OUTPUT ${METAL_LIB}
-        COMMAND xcrun -sdk macosx metallib ${METAL_AIR} -o ${METAL_LIB}
-        DEPENDS ${METAL_AIR}
+        COMMAND xcrun -sdk macosx metallib ${METAL_AIRS} -o ${METAL_LIB}
+        DEPENDS ${METAL_AIRS}
         COMMENT "Linking Metal library"
     )
 
@@ -268,7 +273,7 @@ else()
 
         enable_language(CUDA)
         add_compile_definitions(USE_CUDA)
-        set(GPU_BACKEND_SRC src/modules/Heian.cu)
+        set(GPU_BACKEND_SRC src/modules/Heian.cu src/modules/MEMOtails.cu)
     else()
         message(FATAL_ERROR "No GPU backend available (Metal/CUDA not found)")
     endif()

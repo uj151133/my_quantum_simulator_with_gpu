@@ -8,10 +8,12 @@
 #include <unordered_map>
 #include <vector>
 #include <cstdlib>
+#include <functional>
 #include <boost/fiber/operations.hpp>   // GPU 待ちで他の fiber に譲る
 #include "../models/arrayLeaf.hpp"
 #include "../models/qmdd.hpp"
 #include "backend.hpp"
+#include "MEMOtails.h"  // GPU 側の Memo
 #include "Heian.h"      // 公開 API と Metal 固有の型（GPUInputHeader / NormValHost / makeHeader）
 
 // このファイルは ARC 前提（CMakeLists.txt で -fobjc-arc を付けている）。
@@ -70,9 +72,9 @@ struct MtlScratch {
 
 // dense 化できる上限。シェーダは tid を uint で索引しているので 2^32 要素は扱えず、
 // メモリにも載らない。uint32 が黙ってラップして不正なバッファを作るのを防ぐ。
-// store（LeafStore）が列・対角なら要素数は dim、一般なら dim*dim。
+// store（LeafStore）が列・対角なら要素数は dim、スカラーなら 1、一般なら dim*dim。
 static inline uint32_t checkedElems(const char* op, uint64_t dim, uint32_t store) {
-    const uint64_t total = (store == STORE_GENERAL) ? dim * dim : dim;
+    const uint64_t total = (store == STORE_GENERAL) ? dim * dim : (store == STORE_SCALAR) ? 1 : dim;
     if (total > 0x7FFFFFFFull) {
         fprintf(stderr,
                 "FATAL @%s: dense block too large: dim=%llu -> %llu elements. "
@@ -166,9 +168,12 @@ static inline id<MTLBuffer> peekBuffer(void* p) {
 // dim は深さごとに変わるためバケットはサイズ別に複数でき、あるサイズの空きは
 // 別サイズの確保には使えない。空きがあるのに OOM するのを避けるための最後の手段。
 static size_t poolReclaimLocked() {
+    // MEMOtails は解放済みのバッファを指していることがある。手放す前に表を空にする
+    memoTailsClear(getMetalContext().queue);
     size_t freed = 0;
     for (auto& kv : g_freePool) {
         for (void* q : kv.second) {
+            memoTailsResidencyRemove(q);
             g_ptrSize.erase(q);
             id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)q;   // retain を手放す
             (void)b;
@@ -176,6 +181,7 @@ static size_t poolReclaimLocked() {
         }
         kv.second.clear();
     }
+    memoTailsResidencyCommit();
     return freed;
 }
 
@@ -203,6 +209,7 @@ static void* poolAlloc(id<MTLDevice> dev, NSUInteger len) {
     }
     void* p = handOverBuffer(b);        // retain してハンドル化
     g_ptrSize[p] = (size_t)len;
+    memoTailsResidencyAdd(p);           // MEMOtails の候補になりうる
     return p;
 }
 
@@ -825,6 +832,16 @@ static id<MTLBuffer> newBufWithBytesOrThrow(id<MTLDevice> dev, const void* src, 
     return b;
 }
 
+// MEMOtails を使えるか（macOS 15 以降）。最初に使うときに表と常駐セットを作る（MEMOtails.mm）
+static bool ensureMemoTails() {
+    auto& ctx = getMetalContext();
+    return memoTailsEnsure(ctx.device, ctx.library, ctx.queue, BATCH_TG,
+                           [](const std::function<void(void*)>& f) {
+                               std::lock_guard<std::mutex> lk(g_poolMx);
+                               for (auto& kv : g_ptrSize) f(kv.first);
+                           });
+}
+
 API_AVAILABLE(macos(13.0))
 static void runBatchFusedMetal(BatchOpKind opKind, BatchJob* jobs, int nJobs) {
     if (!jobs || nJobs <= 0) return;
@@ -850,6 +867,7 @@ static void runBatchFusedMetal(BatchOpKind opKind, BatchJob* jobs, int nJobs) {
         for (int i = 0; i < nJobs; ++i) { poolFree(outReH[i]); poolFree(outImH[i]); }
     };
     id<MTLBuffer> outBuf = nil;           // 結果（try の外で読む）
+    id<MTLBuffer> memoOutBuf = nil;       // MEMOtails の結果（try の外で読む）
     try {
         uint32_t partialAcc = 0;
         for (int i = 0; i < nJobs; ++i) {
@@ -914,6 +932,15 @@ static void runBatchFusedMetal(BatchOpKind opKind, BatchJob* jobs, int nJobs) {
         id<MTLComputePipelineState> pNa = getPSO(dev, ctx.library, @"batch_norm_apply");
         id<MTLComputePipelineState> pH1 = getPSO(dev, ctx.library, @"batch_hash_pass1");
         id<MTLComputePipelineState> pH2 = getPSO(dev, ctx.library, @"batch_hash_finalize");
+
+        // MEMOtails: 結果ごとの候補と、表に書くための自分のハンドル
+        const bool memoGpu = ensureMemoTails();
+        id<MTLBuffer> handleBuf = nil;
+        if (memoGpu) {
+            memoOutBuf = allocBufOrThrow(dev, memoTailsOutBytes(nJobs32));
+            handleBuf  = memoTailsMakeHandles(dev, outReH.data(), outImH.data(), nJobs32);
+            memoTailsResidencyCommit();   // 新しく確保したバッファを常駐セットに反映する
+        }
 
         const MTLSize tgs    = MTLSizeMake(BATCH_TG, 1, 1);
         const MTLSize gridTG = MTLSizeMake(gridTotal, 1, 1);
@@ -982,6 +1009,11 @@ static void runBatchFusedMetal(BatchOpKind opKind, BatchJob* jobs, int nJobs) {
             [enc setBuffer:outBuf  offset:0 atIndex:2];
             [enc setBytes:&nJobs32 length:sizeof(uint32_t) atIndex:3];
             [enc dispatchThreads:perJob threadsPerThreadgroup:perJobTG(pH2)];
+
+            if (memoGpu) {
+                // 7〜9. MEMOtails（表を引く・候補と比べる・表に書く）
+                memoTailsEncode(enc, descBuf, outBuf, b2oBuf, memoOutBuf, handleBuf, nJobs32, gridTG, tgs);
+            }
             [enc endEncoding];
         }
 
@@ -1000,6 +1032,9 @@ static void runBatchFusedMetal(BatchOpKind opKind, BatchJob* jobs, int nJobs) {
         jobs[i].outRe = outReH[i];
         jobs[i].outIm = outImH[i];
         jobs[i].outId = (zr && zi) ? 0 : static_cast<int64_t>(o.hash);
+        if (memoOutBuf != nil && !(zr && zi)) {  // MEMOtails が見つけて中身も一致した葉の候補（MEMOheads が確かめて使う）
+            memoTailsReadHint(memoOutBuf, static_cast<uint32_t>(i), &jobs[i].memoId, &jobs[i].memoRe, &jobs[i].memoIm);
+        }
     }
 }
 
@@ -1060,6 +1095,20 @@ extern "C" bool copyGpuBufferToHostDouble(void* gpuHandle, double* dst, size_t c
     return true;
 }
 
+
+// MEMOheads 用。n 組の葉の実部・虚部がビット単位で同じか（CUDA 側 Heian.cu の gpuLeafBuffersEqualMany と同じ）。
+// バッファは共有メモリ（StorageModeShared）なので、GPU に投げずに CPU からそのまま比べる。
+// 比べる葉はどちらも作り終わっている（書き込みの完了を待った後）ので、ここで同期は要らない。
+extern "C" void gpuLeafBuffersEqualMany(const LeafCmp* pairs, int n, uint8_t* equal) {
+    auto same = [](void* a, void* b, uint64_t count) {
+        if (!a) return true;
+        id<MTLBuffer> x = (__bridge id<MTLBuffer>)a;
+        id<MTLBuffer> y = (__bridge id<MTLBuffer>)b;
+        return memcmp(x.contents, y.contents, count * sizeof(gpu_precision)) == 0;
+    };
+    for (int t = 0; t < n; ++t)
+        equal[t] = (same(pairs[t].aRe, pairs[t].bRe, pairs[t].count) && same(pairs[t].aIm, pairs[t].bIm, pairs[t].count)) ? 1 : 0;
+}
 
 // ArrayLeaf のデストラクタから呼ばれる。解放せずプールへ返す（CUDA 側 Heian.cu と同じ）。
 void releaseGpuBuffer(void* p) {

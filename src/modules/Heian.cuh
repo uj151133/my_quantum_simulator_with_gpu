@@ -26,6 +26,10 @@ struct BatchJob {
     int64_t  outId   = 0;
     gpu_precision outCoef[2] = {0, 0};
     uint32_t dim     = 0;         // 結果の一辺（mul/add は A.dim、kron は A.dim*B.dim）
+    // MEMOtails（GPU 側の表）で見つけた同じ中身の葉の候補。id = 0 なら候補なし
+    int64_t  memoId  = 0;
+    void*    memoRe  = nullptr;
+    void*    memoIm  = nullptr;
 };
 
 #ifdef __cplusplus
@@ -89,6 +93,36 @@ struct PostOut {
     uint64_t hash;
     uint32_t zeroRe;   // 実部が全要素ゼロなら 1
     uint32_t zeroIm;   // 虚部が全要素ゼロなら 1
+    // MEMOtails（GPU 側の表）で見つけて中身が一致した葉の id とバッファ。0 なら候補なし
+    uint64_t memoId;
+    uint64_t memoRe;
+    uint64_t memoIm;
+    uint32_t memoDiff; // 候補と比べて違う要素があれば 1
+    uint32_t memoPad;
+};
+
+// splitmix64 / MurmurHash3 の fmix64（要素ハッシュと MEMOtails の id で使う）
+__device__ inline uint64_t fmix64(uint64_t k) {
+    k ^= k >> 33; k *= 0xff51afd7ed558ccdull;
+    k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ull;
+    k ^= k >> 33;
+    return k;
+}
+
+// バッチ実行の 1 ジョブ分の記述子（Heian.cu と MEMOtails.cu のカーネルが読む）
+struct JobDescCUDA {
+    GPUInputHeaderCUDA hdrA, hdrB;
+    const GPUEdge* edgesA;
+    const GPUEdge* edgesB;
+    const double*  inReA;  const double* inImA;
+    const double*  inReB;  const double* inImB;
+    double*        outRe;  double*       outIm;
+    uint32_t dim;          // 結果の一辺
+    uint32_t total;        // 結果の要素数（持ち方で決まる。GENERAL なら dim*dim、列・対角なら dim）
+    uint32_t outStore;     // 結果の持ち方（LeafStore）
+    uint32_t firstBlock;   // このジョブの先頭ブロック番号
+    uint32_t partialOff;   // 部分和バッファ内のオフセット
+    uint32_t nBlocks;
 };
 
 // L2 正規化後は全要素 <= 1 なので、この絶対値閾値がそのまま相対誤差になる

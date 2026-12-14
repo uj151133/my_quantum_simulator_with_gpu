@@ -1,21 +1,12 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#include "HeianShared.h"   // MEMOtails.metal と共有する型（GPUInputHeader / JobDesc / BatchOut / fmix64）
+
 struct GPUEdge {
     float re;
     float im;
     int    childIndex; // -1 = terminal
-};
-
-struct GPUInputHeader {
-    uint kind;
-    float root_re;
-    float root_im;
-    uint dim;      // sv.size（=行列の一辺）
-    uint hasRe;    // 0 なら実部バッファを持たない（全要素ゼロ）。inRe は参照しない
-    uint hasIm;    // 0 なら虚部バッファを持たない（全要素ゼロ）。inIm は参照しない
-    uint pad;      // 単位行列パディング倍率。実効の一辺は dim*pad。Heian.mm と一致させること
-    uint store;    // 密葉のバッファの持ち方（下の STORE_*）
 };
 
 // 実効の一辺（パディング後）
@@ -25,13 +16,15 @@ inline uint effDim(const device GPUInputHeader& h) { return h.dim * h.pad; }
 constant constexpr uint STORE_GENERAL  = 0;   // dim×dim を行優先で全部
 constant constexpr uint STORE_COLUMN   = 1;   // 第 0 列だけ（dim 要素）
 constant constexpr uint STORE_DIAGONAL = 2;   // 対角だけ（dim 要素）
+constant constexpr uint STORE_SCALAR   = 3;   // スカラー×単位行列の値 1 つ（1 要素）
 
-inline uint elemCount(uint store, uint dim) { return store == STORE_GENERAL ? dim * dim : dim; }
+inline uint elemCount(uint store, uint dim) { return store == STORE_GENERAL ? dim * dim : store == STORE_SCALAR ? 1u : dim; }
 
 // 結果の t 番目の要素が (row, col) のどこにあたるか（Heian.cu の elemPos と同じ）
 inline void elemPos(uint store, uint dim, uint t, thread uint& row, thread uint& col) {
     if (store == STORE_COLUMN)        { row = t; col = 0u; }
     else if (store == STORE_DIAGONAL) { row = t; col = t; }
+    else if (store == STORE_SCALAR)   { row = 0u; col = 0u; }
     else                              { row = t / dim; col = t - row * dim; }
 }
 
@@ -119,10 +112,9 @@ inline float2 cmul(float2 a, float2 b) {
     return float2(a.x*b.x - a.y*b.y, a.x*b.y + a.y*b.x);
 }
 
-inline ulong fnv1a64_step(ulong h, ulong v) {
-    h ^= v;
-    h *= 1099511628211ul;
-    return h;
+// 要素 1 つ分のハッシュ（Heian.cu の elemHash と同じ混ぜ方）。全要素分を加算で合成する。
+inline ulong elemHash(ulong i, ulong reBits, ulong imBits) {
+    return fmix64(fmix64(fmix64(i + 0x9e3779b97f4a7c15ul) ^ reBits) ^ imBits);
 }
 
 kernel void hash_pass1(
@@ -147,10 +139,7 @@ kernel void hash_pass1(
         if (outRe[tid] != 0.0f) outCoef[0].zeroRe = 0u;
         if (outIm[tid] != 0.0f) outCoef[0].zeroIm = 0u;
 
-        h = 1469598103934665603ul;
-        h = fnv1a64_step(h, (ulong)tid);   // 位置を混ぜる（並べ替えを別物にする）
-        h = fnv1a64_step(h, (ulong)as_type<uint>(outRe[tid]));
-        h = fnv1a64_step(h, (ulong)as_type<uint>(outIm[tid]));
+        h = elemHash((ulong)tid, (ulong)as_type<uint>(outRe[tid]), (ulong)as_type<uint>(outIm[tid]));   // 位置も混ぜる（並べ替えを別物にする）
     }
 
     threadgroup ulong sh[1024];
@@ -239,6 +228,7 @@ inline float2 evalInput(
         uint idx;
         if (hdr.store == STORE_COLUMN)        { if (col != 0u) return float2(0.0, 0.0); idx = row; }
         else if (hdr.store == STORE_DIAGONAL) { if (row != col) return float2(0.0, 0.0); idx = row; }
+        else if (hdr.store == STORE_SCALAR)   { if (row != col) return float2(0.0, 0.0); idx = 0u; }
         else                                  { idx = row * hdr.dim + col; }
         // 全要素ゼロの成分はバッファを持たない（容量削減）。そのポインタは触らない。
         float2 v = float2(hdr.hasRe != 0u ? inRe[idx] : 0.0f,
@@ -286,7 +276,7 @@ kernel void materialize_any(
 // mul の結果の (row, col) 要素。対角の葉は k = row（A 側）か k = col（B 側）だけが非ゼロなので、
 // その 1 項だけを計算する（0 の項を足さないだけで結果は同じ）。Heian.cu の mulElem と同じ規約にすること。
 inline bool isDiagLeaf(const device GPUInputHeader& h) {
-    return h.kind == 2u && h.store == STORE_DIAGONAL;
+    return h.kind == 2u && (h.store == STORE_DIAGONAL || h.store == STORE_SCALAR);
 }
 
 inline float2 mulElem(
@@ -451,10 +441,7 @@ kernel void postprocess_fused(
     for (uint i = t; i < total; i += tgsz) {
         if (re[i] != 0.0f) outCoef[0].zeroRe = 0u;   // 書く値は必ず 0 なので競合しても同じ
         if (im[i] != 0.0f) outCoef[0].zeroIm = 0u;
-        ulong x = 1469598103934665603ul;
-        x = fnv1a64_step(x, (ulong)i);
-        x = fnv1a64_step(x, (ulong)as_type<uint>(re[i]));
-        x = fnv1a64_step(x, (ulong)as_type<uint>(im[i]));
+        ulong x = elemHash((ulong)i, (ulong)as_type<uint>(re[i]), (ulong)as_type<uint>(im[i]));
         h += x;   // 加算合成（XOR の打ち消しを避ける）
     }
     sh[t] = h;
@@ -476,39 +463,8 @@ kernel void postprocess_fused(
 // Heian.cu の batch_*_kernel と同じ構成。threadgroup → ジョブ番号 を表（blockToOp）で引き、
 // 全ジョブを 1 回の dispatch で回す。
 // ジョブ記述子は入出力バッファを gpuAddress で直接持つ（Metal 3 が必要）。
-// ★ Heian.mm の JobDescMetal / BatchOutHost と並び・型を一致させること
+// JobDesc / BatchOut は HeianShared.h（★ Heian.mm の JobDescMetal / BatchOutHost と並び・型を一致させること）
 // ============================================================================
-constant constexpr uint BATCH_TG = 256;
-
-struct JobDesc {
-    GPUInputHeader hdrA;           //   0
-    GPUInputHeader hdrB;           //  32
-    uint edgeOffA;                 //  64  エッジ連結バッファ内の先頭（QMDD のとき）
-    uint edgeOffB;                 //  68
-    uint dim;                      //  72  結果の一辺
-    uint total;                    //  76  結果の要素数（持ち方で決まる）
-    uint firstBlock;               //  80  このジョブの先頭 threadgroup 番号
-    uint partialOff;               //  84  部分和バッファ内のオフセット
-    uint nBlocks;                  //  88
-    uint outStore;                 //  92  結果の持ち方（次のポインタはちょうど 8 バイト境界）
-    const device float* inReA;     //  96
-    const device float* inImA;     // 104
-    const device float* inReB;     // 112
-    const device float* inImB;     // 120
-    device float* outRe;           // 128
-    device float* outIm;           // 136
-};                                 // 144
-static_assert(sizeof(GPUInputHeader) == 32, "GPUInputHeader の大きさが Heian.mm と合わない");
-static_assert(sizeof(JobDesc) == 144, "JobDesc の大きさが Heian.mm の JobDescMetal と合わない");
-
-struct BatchOut {
-    float coefRe;                  //  0
-    float coefIm;                  //  4
-    uint  zeroRe;                  //  8  実部が全要素ゼロなら 1
-    uint  zeroIm;                  // 12
-    ulong hash;                    // 16
-};                                 // 24
-static_assert(sizeof(BatchOut) == 24, "BatchOut の大きさが Heian.mm の BatchOutHost と合わない");
 
 // 演算本体。opKind: 0=mul 1=add 2=kron（Heian.mm の BatchOpKind と同じ値）
 kernel void batch_op(
@@ -639,10 +595,7 @@ kernel void batch_hash_pass1(
     if (tid < j.total) {
         if (j.outRe[tid] != 0.0f) out[op].zeroRe = 0u;   // 書く値は必ず 0
         if (j.outIm[tid] != 0.0f) out[op].zeroIm = 0u;
-        h = 1469598103934665603ul;
-        h = fnv1a64_step(h, (ulong)tid);
-        h = fnv1a64_step(h, (ulong)as_type<uint>(j.outRe[tid]));
-        h = fnv1a64_step(h, (ulong)as_type<uint>(j.outIm[tid]));
+        h = elemHash((ulong)tid, (ulong)as_type<uint>(j.outRe[tid]), (ulong)as_type<uint>(j.outIm[tid]));
     }
     sh[lt] = h;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -666,3 +619,4 @@ kernel void batch_hash_finalize(
     for (uint i = 0; i < j.nBlocks; ++i) h += partial[j.partialOff + i];   // 部分和を加算合成
     out[op].hash = h;
 }
+

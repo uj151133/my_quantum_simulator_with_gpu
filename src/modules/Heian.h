@@ -27,6 +27,10 @@ struct BatchJob {
     int64_t  outId   = 0;
     gpu_precision outCoef[2] = {0, 0};
     uint32_t dim     = 0;         // 結果の一辺（mul/add は A.dim、kron は A.dim*B.dim）
+    // MEMOtails（GPU 側の表）で見つけた同じ中身の葉の候補。id = 0 なら候補なし
+    int64_t  memoId  = 0;
+    void*    memoRe  = nullptr;
+    void*    memoIm  = nullptr;
 };
 
 #ifdef __cplusplus

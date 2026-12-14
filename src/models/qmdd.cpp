@@ -129,7 +129,7 @@ namespace {
         std::vector<std::complex<double>> ket(dim, {0.0, 0.0});
         for (size_t r = 0; r < dim; ++r) {
             if (leaf->store == STORE_COLUMN)        ket[r] = {re[r], im[r]};
-            else if (leaf->store == STORE_DIAGONAL) { if (r == 0) ket[r] = {re[0], im[0]}; }
+            else if (leaf->store == STORE_DIAGONAL || leaf->store == STORE_SCALAR) { if (r == 0) ket[r] = {re[0], im[0]}; }
             else                                    ket[r] = {re[r * dim], im[r * dim]};
         }
         return ket;
@@ -305,8 +305,8 @@ void QMDDEdge::release_() {
     }
 }
 
-ArrayLeaf* pluck(size_t dim, void* reBuf, void* imBuf, int64_t id, uint32_t store) {
-    return new ArrayLeaf(dim, reBuf, imBuf, id, store);   // 所有は最初にこれを包む QMDDEdge へ
+ArrayLeaf* pluck(size_t dim, void* reBuf, void* imBuf, int64_t id, uint32_t store, uint64_t contentHash) {
+    return new ArrayLeaf(dim, reBuf, imBuf, id, store, contentHash);   // 所有は最初にこれを包む QMDDEdge へ
 }
 
 int QMDDEdge::level() const {

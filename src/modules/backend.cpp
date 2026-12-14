@@ -22,7 +22,7 @@ static uint32_t fillNode(
     vector<GPUEdge>& outEdges,
     vector<uint32_t>& shapes
 ) {
-    if (!node) return SHAPE_COL | SHAPE_DIAG;
+    if (!node) return SHAPE_COL | SHAPE_DIAG | SHAPE_SCALAR;
 
     const size_t base = static_cast<size_t>(nodeIndex) * 4;
     if (outEdges.size() < base + 4) outEdges.resize(base + 4);
@@ -39,11 +39,11 @@ static uint32_t fillNode(
 
             if (isZeroWeight(e.weight)) {
                 ge.childIndex = -1;
-                child[i][j] = SHAPE_COL | SHAPE_DIAG | 4u;   // 4 = 零ブロックの印
+                child[i][j] = SHAPE_COL | SHAPE_DIAG | SHAPE_SCALAR | 4u;   // 4 = 零ブロックの印
             } else if (e.isTerminal || e.key_ == 0) {
                 ge.childIndex = -1;
                 // w·I（一辺 2^(level-1)）。1×1 ならスカラーなので列でもある
-                child[i][j] = (level <= 1) ? (SHAPE_COL | SHAPE_DIAG) : SHAPE_DIAG;
+                child[i][j] = (level <= 1) ? (SHAPE_COL | SHAPE_DIAG | SHAPE_SCALAR) : (SHAPE_DIAG | SHAPE_SCALAR);
             } else {
                 const int64_t childKey = e.key_;
 
@@ -77,6 +77,9 @@ static uint32_t fillNode(
         shape |= SHAPE_COL;
     if (isZero(child[0][1]) && isZero(child[1][0]) && (child[0][0] & SHAPE_DIAG) && (child[1][1] & SHAPE_DIAG))
         shape |= SHAPE_DIAG;
+    // 対角の 2 ブロックが同じスカラー×単位行列（同じ枝）なら、全体も同じスカラー×単位行列
+    if ((shape & SHAPE_DIAG) && (child[0][0] & SHAPE_SCALAR) && (child[1][1] & SHAPE_SCALAR) && node->edges[0][0] == node->edges[1][1])
+        shape |= SHAPE_SCALAR;
     return shape;
 }
 
@@ -125,7 +128,8 @@ GPUInput wrapSV(const QMDDEdge& root) {
     out.store = leaf->store;
     // 持ち方から分かる形だけを使う（GENERAL で持っている葉の中身までは調べない）
     out.shape = leaf->store == STORE_COLUMN   ? SHAPE_COL
-              : leaf->store == STORE_DIAGONAL ? SHAPE_DIAG : 0u;
+              : leaf->store == STORE_DIAGONAL ? SHAPE_DIAG
+              : leaf->store == STORE_SCALAR   ? (SHAPE_DIAG | SHAPE_SCALAR) : 0u;
 
     return out;
 }
@@ -140,7 +144,7 @@ GPUInput farewell(const QMDDEdge& root) {
             GPUInput out;
             out.kind = SonKind::Terminal;
             setRootWeight(out, root);
-            out.shape = SHAPE_DIAG;   // w·I。一辺が 1 のときだけ列でもある（effShape で扱う）
+            out.shape = SHAPE_DIAG | SHAPE_SCALAR;   // w·I。一辺が 1 のときだけ列でもある（effShape で扱う）
             return out;
         }
         default:
@@ -152,7 +156,7 @@ GPUInput farewell(const QMDDEdge& root) {
 static uint32_t effShape(const GPUInput& in) {
     uint32_t sh = in.shape;
     if (in.kind == SonKind::Terminal && effDim(in) <= 1) sh |= SHAPE_COL;
-    if (in.pad > 1) sh &= SHAPE_DIAG;
+    if (in.pad > 1) sh &= (SHAPE_DIAG | SHAPE_SCALAR);   // w·I ⊗ I も w·I
     return sh;
 }
 
@@ -160,11 +164,12 @@ uint32_t outputStore(GpuOp op, const GPUInput& A, const GPUInput& B) {
     const uint32_t a = effShape(A), b = effShape(B);
     uint32_t sh = 0;
     switch (op) {
-        case GpuOp::Mul:  sh = (b & SHAPE_COL) | (a & b & SHAPE_DIAG); break;   // A·(列) は列
+        case GpuOp::Mul:  sh = (b & SHAPE_COL) | (a & b & (SHAPE_DIAG | SHAPE_SCALAR)); break;   // A·(列) は列
         case GpuOp::Add:  sh = a & b; break;
         case GpuOp::Kron: sh = a & b; break;
     }
     if (PARAMETER.leaf.column   && (sh & SHAPE_COL))  return STORE_COLUMN;
+    if (sh & SHAPE_SCALAR) return STORE_SCALAR;   // スカラー×単位行列は常に 1 要素で持つ
     if (PARAMETER.leaf.diagonal && (sh & SHAPE_DIAG)) return STORE_DIAGONAL;
     return STORE_GENERAL;
 }

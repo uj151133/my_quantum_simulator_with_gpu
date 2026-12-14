@@ -138,7 +138,7 @@ struct QMDDNode {
 void disableEdgeReleaseAtExit();
 template <class... Args>
 inline QMDDNode* bet(Args&&... args) { return new QMDDNode(std::forward<Args>(args)...); }
-ArrayLeaf* pluck(size_t dim, void* reBuf, void* imBuf, int64_t id, uint32_t store = STORE_GENERAL);
+ArrayLeaf* pluck(size_t dim, void* reBuf, void* imBuf, int64_t id, uint32_t store = STORE_GENERAL, uint64_t contentHash = 0);
 
 class QMDDGate{
 private:

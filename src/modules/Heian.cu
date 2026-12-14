@@ -12,6 +12,7 @@
 #include <tuple>
 
 #include "Heian.cuh"
+#include "MEMOtails.cuh"
 #include "backend.hpp"
 #include "../models/arrayLeaf.hpp"
 #include <boost/fiber/operations.hpp>   // GPU 待ちで他の fiber に譲る
@@ -34,6 +35,8 @@ static std::unordered_map<void*, size_t> g_ptrSize;                // ポイン�
 // dim は深さごとに変わるためバケットはサイズ別に複数でき、あるサイズの空きは
 // 別サイズの確保には使えない。空きがあるのに OOM するのを避けるための最後の手段。
 static size_t poolReclaimLocked() {
+    // MEMOtails は解放済みのバッファを指していることがある。cudaFree した後に比べに行かないよう先に空にする
+    memoTailsClear();
     size_t freed = 0;
     for (auto& kv : g_freePool) {
         for (void* q : kv.second) {
@@ -89,10 +92,11 @@ __device__ inline Cx cadd(Cx a, Cx b) {
     return {a.re + b.re, a.im + b.im};
 }
 
-__device__ inline uint64_t fnv1a64_step(uint64_t h, uint64_t v) {
-    h ^= v;
-    h *= 1099511628211ull;
-    return h;
+// 要素 1 つ分のハッシュ（位置 i と実部・虚部のビット列）。全要素分を加算で合成する。
+// 以前の FNV 1 段ずつでは混ざり方が弱く、加算合成と組み合わせると構造的な値（同じ大きさの
+// 振幅、ゼロが多い等）で系統的に衝突した。splitmix64 / MurmurHash3 の fmix64 で十分に混ぜる。
+__device__ inline uint64_t elemHash(uint64_t i, uint64_t reBits, uint64_t imBits) {
+    return fmix64(fmix64(fmix64(i + 0x9e3779b97f4a7c15ull) ^ reBits) ^ imBits);
 }
 
 __device__ Cx evalDD(
@@ -137,11 +141,12 @@ __device__ Cx evalDD(
 __device__ inline void elemPos(uint32_t store, uint32_t dim, uint32_t t, uint32_t& row, uint32_t& col) {
     if (store == STORE_COLUMN)        { row = t; col = 0u; }
     else if (store == STORE_DIAGONAL) { row = t; col = t; }
+    else if (store == STORE_SCALAR)   { row = 0u; col = 0u; }   // 1 要素（w·I の w）
     else                              { row = t / dim; col = t - row * dim; }
 }
 
 __device__ inline uint32_t elemCountD(uint32_t store, uint32_t dim) {
-    return store == STORE_GENERAL ? dim * dim : dim;
+    return store == STORE_GENERAL ? dim * dim : store == STORE_SCALAR ? 1u : dim;
 }
 
 __device__ Cx evalInput(
@@ -165,6 +170,7 @@ __device__ Cx evalInput(
         uint32_t idx;
         if (hdr.store == STORE_COLUMN)        { if (col != 0u) return {0.0, 0.0}; idx = row; }
         else if (hdr.store == STORE_DIAGONAL) { if (row != col) return {0.0, 0.0}; idx = row; }
+        else if (hdr.store == STORE_SCALAR)   { if (row != col) return {0.0, 0.0}; idx = 0u; }
         else                                  { idx = row * hdr.dim + col; }
         // 全要素ゼロの成分はバッファを持たない（容量削減）。その場合は 0 とみなす。
         Cx v{inRe ? inRe[idx] : 0.0, inIm ? inIm[idx] : 0.0};
@@ -179,7 +185,7 @@ __device__ Cx evalInput(
 // mul の結果の (row, col) 要素。対角の葉は k = row（A 側）か k = col（B 側）だけが非ゼロなので、
 // その 1 項だけを計算する（0 の項を足さないだけで結果は同じ。符号付きゼロも +0 に揃える）。
 __device__ inline bool isDiagLeaf(const GPUInputHeaderCUDA& h) {
-    return h.kind == KIND_SV && h.store == STORE_DIAGONAL;
+    return h.kind == KIND_SV && (h.store == STORE_DIAGONAL || h.store == STORE_SCALAR);
 }
 
 __device__ inline Cx mulElem(
@@ -426,10 +432,7 @@ __global__ void postprocess_fused_kernel(
     for (uint32_t i = t; i < total; i += blockDim.x) {
         if (re[i] != 0.0) out->zeroRe = 0u;   // 書く値は必ず 0 なので競合しても同じ
         if (im[i] != 0.0) out->zeroIm = 0u;
-        uint64_t x = 1469598103934665603ull;
-        x = fnv1a64_step(x, static_cast<uint64_t>(i));
-        x = fnv1a64_step(x, static_cast<uint64_t>(__double_as_longlong(re[i])));
-        x = fnv1a64_step(x, static_cast<uint64_t>(__double_as_longlong(im[i])));
+        uint64_t x = elemHash(i, static_cast<uint64_t>(__double_as_longlong(re[i])), static_cast<uint64_t>(__double_as_longlong(im[i])));
         h += x;   // 加算合成（XORの打ち消しを避ける）
     }
     sh[t] = h;
@@ -492,10 +495,7 @@ __global__ void hash_pass1_kernel(
         // 複数スレッドが同時に書いても結果は同じ（競合しても問題ない）。
         if (re[tid] != 0.0) out->zeroRe = 0u;
         if (im[tid] != 0.0) out->zeroIm = 0u;
-        h = 1469598103934665603ull;
-        h = fnv1a64_step(h, static_cast<uint64_t>(tid));   // 位置を混ぜる
-        h = fnv1a64_step(h, static_cast<uint64_t>(__double_as_longlong(re[tid])));
-        h = fnv1a64_step(h, static_cast<uint64_t>(__double_as_longlong(im[tid])));
+        h = elemHash(tid, static_cast<uint64_t>(__double_as_longlong(re[tid])), static_cast<uint64_t>(__double_as_longlong(im[tid])));
     }
     sh[t] = h;
     __syncthreads();
@@ -604,7 +604,7 @@ struct DenseScratch {
 // そもそも扱えず、8B/要素なのでメモリにも載らない。黙って uint32 をラップさせると
 // bytes=0 で確保して未初期化メモリを読むため、ここで明示的に落とす。
 static inline uint32_t checkedElems(const char* op, uint64_t dim, uint32_t store) {
-    const uint64_t total = (store == STORE_GENERAL) ? dim * dim : dim;
+    const uint64_t total = (store == STORE_GENERAL) ? dim * dim : (store == STORE_SCALAR) ? 1 : dim;
     if (total > 0x7FFFFFFFull) {
         fprintf(stderr,
                 "FATAL @%s: dense block too large: dim=%llu -> %llu elements "
@@ -632,21 +632,6 @@ namespace {
 constexpr uint32_t BATCH_OP_MUL  = 0;
 constexpr uint32_t BATCH_OP_ADD  = 1;
 constexpr uint32_t BATCH_OP_KRON = 2;
-
-struct JobDescCUDA {
-    GPUInputHeaderCUDA hdrA, hdrB;
-    const GPUEdge* edgesA;
-    const GPUEdge* edgesB;
-    const double*  inReA;  const double* inImA;
-    const double*  inReB;  const double* inImB;
-    double*        outRe;  double*       outIm;
-    uint32_t dim;          // 結果の一辺
-    uint32_t total;        // 結果の要素数（持ち方で決まる。GENERAL なら dim*dim、列・対角なら dim）
-    uint32_t outStore;     // 結果の持ち方（LeafStore）
-    uint32_t firstBlock;   // このジョブの先頭ブロック番号
-    uint32_t partialOff;   // 部分和バッファ内のオフセット
-    uint32_t nBlocks;
-};
 
 // バッチ用の使い回しバッファ（スロットごと・grow-only）
 // グラフにはここの番地が焼き込まれるので、どれかを確保し直したらグラフも捨てる。
@@ -742,6 +727,12 @@ struct GpuSlot {
     DeviceEdgeScratch edgeA, edgeB;
     DenseScratch      denseA, denseB;
     BatchScratch      batch;
+    // 葉の比較（MEMOheads）用。組の記述子と、組ごとの「違う要素があった」印（grow-only）
+    LeafCmp*          dCmp   = nullptr;
+    LeafCmp*          hCmp   = nullptr;   // pinned
+    uint32_t*         dDiff  = nullptr;
+    uint32_t*         hDiff  = nullptr;   // pinned
+    int               cmpCap = 0;
 
     void ensure() {
         if (stream) return;
@@ -966,10 +957,7 @@ __global__ void batch_hash_pass1_kernel(const JobDescCUDA* jobs, const uint32_t*
     if (tid < j.total) {
         if (j.outRe[tid] != 0.0) out[op].zeroRe = 0u;   // 書く値は必ず 0
         if (j.outIm[tid] != 0.0) out[op].zeroIm = 0u;
-        h = 1469598103934665603ull;
-        h = fnv1a64_step(h, static_cast<uint64_t>(tid));
-        h = fnv1a64_step(h, static_cast<uint64_t>(__double_as_longlong(j.outRe[tid])));
-        h = fnv1a64_step(h, static_cast<uint64_t>(__double_as_longlong(j.outIm[tid])));
+        h = elemHash(tid, static_cast<uint64_t>(__double_as_longlong(j.outRe[tid])), static_cast<uint64_t>(__double_as_longlong(j.outIm[tid])));
     }
     sh[t] = h;
     __syncthreads();
@@ -989,7 +977,6 @@ __global__ void batch_hash_finalize_kernel(const JobDescCUDA* jobs, uint32_t nJo
     for (uint32_t i = 0; i < j.nBlocks; ++i) h += partial[j.partialOff + i];   // ブロック部分和を加算合成
     out[op].hash = h;
 }
-
 
 // --- ホスト側の共通処理 -----------------------------------------------------
 static void runBatchCommon(uint32_t opKind, BatchJob* jobs, int nJobs) {
@@ -1090,6 +1077,7 @@ static void runBatchCommon(uint32_t opKind, BatchJob* jobs, int nJobs) {
 
     const size_t shmemD = static_cast<size_t>(block) * sizeof(double);
     const size_t shmemU = static_cast<size_t>(block) * sizeof(uint64_t);
+    memoTailsEnsure();
 
     auto encode = [&](cudaStream_t s2) {
         CUDA_CHECK(cudaMemcpyAsync(g_batch.dDesc, g_batch.hDesc,
@@ -1102,6 +1090,7 @@ static void runBatchCommon(uint32_t opKind, BatchJob* jobs, int nJobs) {
         batch_norm_apply_kernel   <<<gridTotal, block, 0, s2>>>(g_batch.dDesc, g_batch.dBlockToOp, g_batch.dOut);
         batch_hash_pass1_kernel   <<<gridTotal, block, shmemU, s2>>>(g_batch.dDesc, g_batch.dBlockToOp, g_batch.dHashPart, g_batch.dOut);
         batch_hash_finalize_kernel<<<finBlocks, 256, 0, s2>>>(g_batch.dDesc, padJobs, g_batch.dHashPart, g_batch.dOut);
+        memoTailsEncode(s2, g_batch.dDesc, padJobs, finBlocks, g_batch.dBlockToOp, gridTotal, block, g_batch.dOut);
         CUDA_CHECK(cudaMemcpyAsync(g_batch.hOut, g_batch.dOut,
                                    padJobs * sizeof(PostOut), cudaMemcpyDeviceToHost, s2));
     };
@@ -1151,6 +1140,11 @@ static void runBatchCommon(uint32_t opKind, BatchJob* jobs, int nJobs) {
         jobs[i].outCoef[0] = static_cast<gpu_precision>(cr);
         jobs[i].outCoef[1] = static_cast<gpu_precision>(ci);
         jobs[i].outId      = static_cast<int64_t>(o.hash);
+        {                                        // MEMOtails が見つけて中身も一致した葉の候補（MEMOheads が確かめて使う）
+            jobs[i].memoId = static_cast<int64_t>(o.memoId);
+            jobs[i].memoRe = reinterpret_cast<void*>(o.memoRe);
+            jobs[i].memoIm = reinterpret_cast<void*>(o.memoIm);
+        }
     }
 
 }
@@ -1369,6 +1363,43 @@ extern "C" bool copyGpuBufferToHostFloat(void* gpuHandle, float* dst, size_t cou
     if (cudaMemcpy(tmp.data(), gpuHandle, count * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
     for (size_t i = 0; i < count; ++i) dst[i] = static_cast<float>(tmp[i]);
     return true;
+}
+
+// 葉の組ごとに、実部・虚部をビット単位で比べ、違う要素があれば diff[組] = 1 にする（blockIdx.y = 組）
+__global__ void leaves_differ_kernel(const LeafCmp* cmp, uint32_t* diff) {
+    const LeafCmp c = cmp[blockIdx.y];
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= c.count) return;
+    bool d = false;
+    if (c.aRe) d |= __double_as_longlong(static_cast<const double*>(c.aRe)[i]) != __double_as_longlong(static_cast<const double*>(c.bRe)[i]);
+    if (c.aIm) d |= __double_as_longlong(static_cast<const double*>(c.aIm)[i]) != __double_as_longlong(static_cast<const double*>(c.bIm)[i]);
+    if (d) diff[blockIdx.y] = 1u;   // 書く値は必ず 1
+}
+
+// MEMOheads 用。n 組をまとめて 1 本のカーネルで比べ、1 回の往復で結果を受け取る。
+extern "C" void gpuLeafBuffersEqualMany(const LeafCmp* pairs, int n, uint8_t* equal) {
+    if (n <= 0) return;
+    SlotGuard slot;
+    if (slot->cmpCap < n) {
+        if (slot->dCmp) { cudaFree(slot->dCmp); cudaFreeHost(slot->hCmp); cudaFree(slot->dDiff); cudaFreeHost(slot->hDiff); }
+        const int cap = std::max(n, 16);
+        CUDA_CHECK(cudaMalloc(&slot->dCmp, cap * sizeof(LeafCmp)));
+        CUDA_CHECK(cudaHostAlloc(&slot->hCmp, cap * sizeof(LeafCmp), cudaHostAllocDefault));
+        CUDA_CHECK(cudaMalloc(&slot->dDiff, cap * sizeof(uint32_t)));
+        CUDA_CHECK(cudaHostAlloc(&slot->hDiff, cap * sizeof(uint32_t), cudaHostAllocDefault));
+        slot->cmpCap = cap;
+    }
+    uint64_t maxCount = 0;
+    for (int t = 0; t < n; ++t) { slot->hCmp[t] = pairs[t]; maxCount = std::max<uint64_t>(maxCount, pairs[t].count); }
+    cudaStream_t st = slot->stream;
+    CUDA_CHECK(cudaMemcpyAsync(slot->dCmp, slot->hCmp, n * sizeof(LeafCmp), cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemsetAsync(slot->dDiff, 0, n * sizeof(uint32_t), st));
+    const int block = QMDD_BLOCK;
+    const dim3 grid(static_cast<uint32_t>((maxCount + block - 1) / block), static_cast<uint32_t>(n));
+    leaves_differ_kernel<<<grid, block, 0, st>>>(slot->dCmp, slot->dDiff);
+    CUDA_CHECK(cudaMemcpyAsync(slot->hDiff, slot->dDiff, n * sizeof(uint32_t), cudaMemcpyDeviceToHost, st));
+    waitStream(slot.s);                         // 他の fiber に譲りながら待つ
+    for (int t = 0; t < n; ++t) equal[t] = slot->hDiff[t] == 0u ? 1 : 0;
 }
 
 // double版（将来的にこちらへ寄せる）

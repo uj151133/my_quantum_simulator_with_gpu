@@ -1,24 +1,64 @@
 #include "mathUtils.hpp"
 #include <vector>
 #include <atomic>
+#include "../models/MEMOheads.hpp"
 
 // 閾値の 1 つ上のノードでは、独立な子演算をまとめて 1 往復で処理する。
 // 桁合わせは実体化せず、倍率だけ渡してカーネル側で単位行列拡張として読ませる。
 
-// 密葉（ArrayLeaf）の一意 id。内容に依らず単調増加カウンタで振る（重複排除はしない）。
-//
-// 背景: GPU の内容ハッシュを id にすると、量子状態のような構造的データで系統的に
-// 衝突し（portfolio で約2%）、その id をキーにした演算キャッシュ/重複排除が
-// 別内容の葉を取り違えて状態を壊した。内容ハッシュを collision-free にするのは
-// GPU 並列ハッシュでは難しいため、密葉は必ず一意の id を持たせ、id による葉の
-// 同一視（重複排除）を構造的に起こさない設計にする。
-//
-// id 空間は他と分離する: 終端=0、QMDDNode の key=正の63bit（XXH3 & 0x7fff...）。
-// 密葉 id は最上位ビットを立てて「負値」にし、ノードキー・終端と絶対に重ならない。
-// atomic なので複数スレッド/ファイバーから同時に呼んでも重複しない。
-static int64_t arrayLeafId() {
-    static std::atomic<uint64_t> ctr{1};
-    return static_cast<int64_t>(ctr.fetch_add(1, std::memory_order_relaxed) | 0x8000000000000000ULL);
+// GPU が作った結果のバッファから密葉の枝を n 本まとめて作る（係数がゼロのものはゼロの枝にしてバッファを返す）。
+// 同じ中身の生きた葉を MEMOheads から探して使い回し、葉の id も中身から決める。
+struct LeafOut {
+    complex<double> w; size_t dim; void* re; void* im; uint32_t store; uint64_t hash;
+    MEMOheads::Hint hint;
+};
+
+static void leafEdges(const LeafOut* r, size_t n, QMDDEdge* out) {
+    std::vector<ArrayLeaf*> fresh;  fresh.reserve(n);
+    std::vector<MEMOheads::Hint> hints;  hints.reserve(n);
+    std::vector<size_t>     idx;    idx.reserve(n);
+    for (size_t t = 0; t < n; ++t) {
+        if (r[t].w == complex<double>(.0, .0)) {
+            releaseGpuBuffer(r[t].re);
+            releaseGpuBuffer(r[t].im);
+            out[t] = edgeZero;
+        } else {
+            fresh.push_back(pluck(r[t].dim, r[t].re, r[t].im, 0, r[t].store, r[t].hash));
+            hints.push_back(r[t].hint);
+            idx.push_back(t);
+        }
+    }
+    if (fresh.empty()) return;
+    std::vector<ArrayLeaf*> leaf(fresh.size());
+    std::vector<uint8_t>    shared(fresh.size());
+    MEMOheads::getInstance().internBatch(fresh.data(), fresh.size(), leaf.data(), shared.data(), hints.data());
+    for (size_t u = 0; u < fresh.size(); ++u) {
+        const LeafOut& o = r[idx[u]];
+        if (!shared[u]) { out[idx[u]] = QMDDEdge(o.w, leaf[u]->id, leaf[u]); continue; }
+        delete fresh[u];                                          // 同じ中身の葉があったので作った方は捨てる（バッファはプールへ）
+        out[idx[u]] = QMDDEdge(o.w, leaf[u]->id, leaf[u]);        // ここで参照 +1
+        leaf[u]->refCount.fetch_sub(1, std::memory_order_acq_rel); // internBatch の +1 を返す（枝が持っているので 0 にはならない）
+    }
+}
+
+static QMDDEdge leafEdge(complex<double> w, size_t dim, void* re, void* im, uint32_t store, uint64_t hash) {
+    LeafOut r{w, dim, re, im, store, hash, {}};
+    QMDDEdge e;
+    leafEdges(&r, 1, &e);
+    return e;
+}
+
+// まとめ投げの結果（jobs）から枝を作る
+static std::vector<QMDDEdge> leafEdges(const std::vector<BatchJob>& jobs) {
+    std::vector<LeafOut> r(jobs.size());
+    for (size_t t = 0; t < jobs.size(); ++t) {
+        const BatchJob& jb = jobs[t];
+        r[t] = LeafOut{complex<double>(jb.outCoef[0], jb.outCoef[1]), jb.dim, jb.outRe, jb.outIm, jb.outStore, uint64_t(jb.outId),
+                       MEMOheads::Hint{jb.memoId, jb.memoRe, jb.memoIm}};
+    }
+    std::vector<QMDDEdge> out(jobs.size());
+    leafEdges(r.data(), r.size(), out.data());
+    return out;
 }
 
 
@@ -64,7 +104,7 @@ static QMDDEdge mulDispatch(const QMDDEdge& a, const QMDDEdge& b) {
         releaseGpuBuffer(outIm);
         return edgeZero;
     }
-    { int64_t lid = arrayLeafId(); return QMDDEdge(complex<double>(outCoef[0], outCoef[1]), lid, pluck(A.dim * A.pad, outRe, outIm, lid, store)); }
+    return leafEdge(complex<double>(outCoef[0], outCoef[1]), A.dim * A.pad, outRe, outIm, store, uint64_t(outId));
 }
 
 // 閾値の 1 つ上のノードの mul。(i,j,k) の 8 つの掛け算をまとめて 1 往復で GPU に投げ、
@@ -119,17 +159,8 @@ static EdgeMatrix mulBatchDispatch(const QMDDEdge& a, const QMDDEdge& b, int dep
     }
     if (!jobs.empty()) {
         runMulBatchWrapper(jobs.data(), static_cast<int>(jobs.size()));
-        for (size_t t = 0; t < jobs.size(); ++t) {
-            const BatchJob& jb = jobs[t];
-            if (jb.outCoef[0] == .0f && jb.outCoef[1] == .0f) {
-                releaseGpuBuffer(jb.outRe);
-                releaseGpuBuffer(jb.outIm);
-                part[slots[t].i][slots[t].j][slots[t].k] = edgeZero;
-            } else {
-                part[slots[t].i][slots[t].j][slots[t].k] =
-                    [&]{ int64_t lid = arrayLeafId(); return QMDDEdge(complex<double>(jb.outCoef[0], jb.outCoef[1]), lid, pluck(jb.dim, jb.outRe, jb.outIm, lid, jb.outStore)); }();
-            }
-        }
+        const std::vector<QMDDEdge> res = leafEdges(jobs);
+        for (size_t t = 0; t < jobs.size(); ++t) part[slots[t].i][slots[t].j][slots[t].k] = res[t];
     }
     for (size_t i = 0; i < 2; i++)
         for (size_t j = 0; j < 2; j++)
@@ -350,7 +381,7 @@ static QMDDEdge addDispatch(const QMDDEdge& a, const QMDDEdge& b) {
         releaseGpuBuffer(outIm);
         return edgeZero;
     }
-    { int64_t lid = arrayLeafId(); return QMDDEdge(complex<double>(outCoef[0], outCoef[1]), lid, pluck(A.dim * A.pad, outRe, outIm, lid, store)); }
+    return leafEdge(complex<double>(outCoef[0], outCoef[1]), A.dim * A.pad, outRe, outIm, store, uint64_t(outId));
 }
 
 // 閾値の 1 つ上のノードの add。4 マスは互いに独立なので、短絡できるものを先に片付け、
@@ -397,17 +428,8 @@ static EdgeMatrix addBatchDispatch(const QMDDEdge& a, const QMDDEdge& b) {
     }
     if (!jobs.empty()) {
         runAddBatchWrapper(jobs.data(), static_cast<int>(jobs.size()));
-        for (size_t k = 0; k < jobs.size(); ++k) {
-            const BatchJob& jb = jobs[k];
-            if (jb.outCoef[0] == .0f && jb.outCoef[1] == .0f) {
-                releaseGpuBuffer(jb.outRe);
-                releaseGpuBuffer(jb.outIm);
-                z[slots[k].i][slots[k].j] = edgeZero;
-            } else {
-                z[slots[k].i][slots[k].j] =
-                    [&]{ int64_t lid = arrayLeafId(); return QMDDEdge(complex<double>(jb.outCoef[0], jb.outCoef[1]), lid, pluck(jb.dim, jb.outRe, jb.outIm, lid, jb.outStore)); }();
-            }
-        }
+        const std::vector<QMDDEdge> res = leafEdges(jobs);
+        for (size_t k = 0; k < jobs.size(); ++k) z[slots[k].i][slots[k].j] = res[k];
     }
     return z;
 }
@@ -579,7 +601,7 @@ static QMDDEdge kronDispatch(const QMDDEdge& e0, const QMDDEdge& e1) {
         releaseGpuBuffer(outIm);
         return edgeZero;
     }
-    { int64_t lid = arrayLeafId(); return QMDDEdge(complex<double>(outCoef[0], outCoef[1]), lid, pluck(A.dim * B.dim, outRe, outIm, lid, store)); }
+    return leafEdge(complex<double>(outCoef[0], outCoef[1]), A.dim * B.dim, outRe, outIm, store, uint64_t(outId));
 }
 
 // 閾値の 1 つ上のノードの kron。子 4 つは互いに独立なので、短絡できるものを先に片付け、
@@ -616,18 +638,8 @@ static EdgeMatrix kronBatchDispatch(const QMDDEdge& e0, const QMDDEdge& e1) {
     }
     if (!jobs.empty()) {
         runKronBatchWrapper(jobs.data(), static_cast<int>(jobs.size()));
-        for (size_t k = 0; k < jobs.size(); ++k) {
-            const BatchJob& jb = jobs[k];
-            QMDDEdge r;
-            if (jb.outCoef[0] == .0f && jb.outCoef[1] == .0f) {
-                releaseGpuBuffer(jb.outRe);
-                releaseGpuBuffer(jb.outIm);
-                r = edgeZero;
-            } else {
-                r = [&]{ int64_t lid = arrayLeafId(); return QMDDEdge(complex<double>(jb.outCoef[0], jb.outCoef[1]), lid, pluck(jb.dim, jb.outRe, jb.outIm, lid, jb.outStore)); }();
-            }
-            z[slots[k].i][slots[k].j] = r;
-        }
+        const std::vector<QMDDEdge> res = leafEdges(jobs);
+        for (size_t k = 0; k < jobs.size(); ++k) z[slots[k].i][slots[k].j] = res[k];
     }
     return z;
 }
